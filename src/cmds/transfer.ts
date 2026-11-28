@@ -33,6 +33,12 @@ async function transferPolicyToEdit(
 }
 
 export function installTransferCommands(program: Command, context: CliContext) {
+  // `transfer` declares -y for its own action, and Commander gives it every
+  // -y on the command line, one written after a subcommand included. So a
+  // subcommand that declares -y reads the flag where it lands as well.
+  const skipsConfirmation = (options?: { yes?: boolean }) =>
+    Boolean(options?.yes || program.opts().yes);
+
   program
     .command("view-policy")
     .description("View token transfer policy")
@@ -72,7 +78,7 @@ export function installTransferCommands(program: Command, context: CliContext) {
       await executeTxWithErrorHandling(
         () => context.glamClient.vault.setPolicy(policy, context.txOptions),
         {
-          skip: options?.yes,
+          skip: skipsConfirmation(options),
           message: timelock.confirm(
             [
               `Confirm adding destination ${pubkey} to allowlist?`,
@@ -119,7 +125,7 @@ export function installTransferCommands(program: Command, context: CliContext) {
       await executeTxWithErrorHandling(
         () => context.glamClient.vault.setPolicy(policy, context.txOptions),
         {
-          skip: options?.yes,
+          skip: skipsConfirmation(options),
           message: timelock.confirm(
             [
               `Confirm removing destination ${pubkey} from allowlist?`,
