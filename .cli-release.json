@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "package": "@glamsystems/glam-cli",
+  "version": "1.4.1",
+  "source": {
+    "repository": "glamsystems/glam",
+    "commit": "ccffb2bdc60348f42233b190bc84c0d91cec984b"
+  },
+  "notes": "### Bug Fixes\n\n* **cli:** depend on @glamsystems/glam-sdk 1.4.1 ([#1821](https://github.com/glamsystems/glam/issues/1821)) ([249c4d0](https://github.com/glamsystems/glam/commit/249c4d08320a9f5919818b515f00c551200483ae))\n* **deps:** update packages with known security advisories ([#1815](https://github.com/glamsystems/glam/issues/1815)) ([c44dde3](https://github.com/glamsystems/glam/commit/c44dde3aab6b53f212eaa4c177f35f9a6719879b))"
+}
