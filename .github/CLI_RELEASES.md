@@ -172,17 +172,22 @@ the scope's registry over `--registry`, and the token exchange goes to that
 registry, so the command sets both.
 
 An existing version is accepted only when its `gitHead` is this commit and its
-integrity equals the tarball's. The verify job waits for the version and checks
-its identity, signature and provenance. It installs the version with
-`--ignore-scripts` and `--prefer-online`. npm's package index can lag the
-version endpoint by minutes. So while the install fails with `ETARGET`, the job
-tries again every 15 seconds, 20 times in all, and then stops and says so. Any
-other install error ends the job at once. The installed tarball's integrity
-must equal the reported one. The job then runs `npm audit signatures`, loads
-the installed version and starts the installed `glam-cli --version`, which
-must print the version on stdout. The finish job
-runs no npm. It checks the registry identity through `fetch` and then completes the
-GitHub Release.
+integrity equals the tarball's. The verify job polls the registry version
+endpoint every 15 seconds within a 20-minute elapsed deadline (capping each
+request timeout to the remaining window and stopping before sleeping past the
+deadline, retrying 404s, transient `5xx`/`429`, and network errors while npm
+asynchronously processes the tarball)
+and checks its identity, signature and provenance. It installs the version with
+`--ignore-scripts`, `--prefer-online`, and a fresh `--cache` directory per
+attempt. npm's package index can lag the version endpoint by minutes. So while
+the install fails with `ETARGET`, the job tries again every 15 seconds, 20
+times in all, and then stops and says so. Any other install error ends the job
+at once. The installed tarball's integrity must equal the reported one. The job
+then runs `npm audit signatures` (with `--prefer-online` and the same cache),
+loads the installed version and starts the installed `glam-cli --version`,
+which must print the version on stdout. The finish job runs no npm. It checks
+the registry identity through `fetch` (within a 5-minute elapsed deadline) and
+then completes the GitHub Release.
 
 The build job's dependencies can change the files they build. They hold the
 job's Actions runtime token, so they can write artifacts and caches of the run.

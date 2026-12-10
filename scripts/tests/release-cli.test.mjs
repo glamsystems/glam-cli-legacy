@@ -17,14 +17,22 @@ import { gzipSync } from "node:zlib";
 import { COMMAND as CHECKED_COMMAND } from "../check-bundle.mjs";
 import {
   COMMAND,
+  FINISH_WAIT_ATTEMPTS,
+  FINISH_WAIT_TIMEOUT_MS,
+  HttpError,
   INSTALL_ATTEMPTS,
   INSTALL_INTERVAL,
   NPM_CLI,
   NPM_ROOT,
+  REQUEST_TIMEOUT_MS,
+  WAIT_ATTEMPTS,
+  WAIT_INTERVAL,
+  WAIT_TIMEOUT_MS,
   assertNpmEntries,
   assertNpmManifest,
   installPublished,
   publishArgs,
+  registry,
   sri,
   tarballFiles,
   tarballName,
@@ -283,7 +291,37 @@ const packCommands = (run) => [
   packCommand(run),
   `npm install --ignore-scripts --no-audit --no-fund ${join(run.root, "pack", tarballName(VERSION))}`,
 ];
-const INSTALL = `npm install --ignore-scripts --no-audit --no-fund --prefer-online ${PACKAGE}@${VERSION}`;
+const INSTALL_PREFIX =
+  "npm install --ignore-scripts --no-audit --no-fund --prefer-online --registry=https://registry.npmjs.org --cache=";
+const INSTALL_SUFFIX = ` ${PACKAGE}@${VERSION}`;
+const AUDIT_PREFIX = "npm audit signatures --prefer-online --cache=";
+const AUDIT_SUFFIX = " --registry=https://registry.npmjs.org";
+const CACHE_PATH_SUFFIX = /\/glam-cli-verify-[^/]+\/cache-1$/;
+
+function extractFlagArgument(command, prefix, suffix) {
+  assert.ok(
+    command.startsWith(prefix) && command.endsWith(suffix),
+    `unexpected command: ${command}`,
+  );
+  return command.slice(prefix.length, command.length - suffix.length);
+}
+
+function assertVerifyCommands(installCommand, auditCommand) {
+  const installCache = extractFlagArgument(
+    installCommand,
+    INSTALL_PREFIX,
+    INSTALL_SUFFIX,
+  );
+  assert.match(installCache, CACHE_PATH_SUFFIX);
+  if (auditCommand !== undefined) {
+    const auditCache = extractFlagArgument(
+      auditCommand,
+      AUDIT_PREFIX,
+      AUDIT_SUFFIX,
+    );
+    assert.equal(auditCache, installCache);
+  }
+}
 
 test("a first publication packs, publishes the tarball, verifies the installation and completes the GitHub Release", (t) => {
   const run = releaseScenario();
@@ -314,12 +352,13 @@ test("a first publication packs, publishes the tarball, verifies the installatio
     new RegExp(`GitHub Release ${TAG} complete`),
   );
   assert.deepEqual(run.commands(), beforeFinish);
-  assert.deepEqual(run.commands(), [
+  const commands = run.commands();
+  assert.deepEqual(commands.slice(0, 3), [
     ...packCommands(run),
     `npm ${publishArgs(packed.RELEASE_TARBALL).join(" ")}`,
-    INSTALL,
-    "npm audit signatures",
   ]);
+  assert.equal(commands.length, 5);
+  assertVerifyCommands(commands[3], commands[4]);
   assert.deepEqual(
     run.requests().filter((line) => line.startsWith("POST")),
     [`POST /repos/${REPOSITORY}/releases`],
@@ -363,11 +402,10 @@ test("a retry after the publication landed skips publishing and completes verifi
   );
   run.step("verify", packed);
   run.step("finish", packed);
-  assert.deepEqual(run.commands(), [
-    ...packCommands(run),
-    INSTALL,
-    "npm audit signatures",
-  ]);
+  const commands = run.commands();
+  assert.deepEqual(commands.slice(0, 2), packCommands(run));
+  assert.equal(commands.length, 4);
+  assertVerifyCommands(commands[2], commands[3]);
 });
 
 for (const [description, registry, message] of [
@@ -816,7 +854,10 @@ test("the verify mode refuses an installed tarball other than the one the build 
     result.stderr,
     /The installed tarball is not the one the build job packed/,
   );
-  assert.deepEqual(run.commands(), [...packCommands(run), INSTALL]);
+  const commands = run.commands();
+  assert.deepEqual(commands.slice(0, 2), packCommands(run));
+  assert.equal(commands.length, 3);
+  assertVerifyCommands(commands[2]);
 });
 
 test("the finish mode refuses a registry version without provenance before any GitHub request", (t) => {
@@ -883,20 +924,277 @@ test("the verify mode refuses a registry version whose tarball is not the packed
   assert.deepEqual(run.commands(), packCommands(run));
 });
 
-test("verification waits until the published version becomes visible", async () => {
+test("registry lookup treats only 404 as absent and passes timeout and no-cache", async () => {
+  let seen;
+  const absent = await registry(VERSION, async (url, init) => {
+    seen = { url, init };
+    return new Response("", { status: 404 });
+  });
+  assert.equal(absent, null);
+  assert.equal(
+    seen.url,
+    `https://registry.npmjs.org/@glamsystems%2fglam-cli/${VERSION}`,
+  );
+  assert.equal(seen.init.headers["cache-control"], "no-cache");
+  assert.ok(seen.init.signal instanceof AbortSignal);
+
+  for (const status of [401, 403, 429, 500, 503]) {
+    await assert.rejects(
+      registry(VERSION, async () => new Response("", { status })),
+      (error) => error instanceof HttpError && error.status === status,
+    );
+  }
+  await assert.rejects(
+    registry(VERSION, async () => {
+      throw new TypeError("network offline");
+    }),
+  );
+  const metadata = { name: PACKAGE, version: VERSION };
+  assert.deepEqual(
+    await registry(VERSION, async () => Response.json(metadata)),
+    metadata,
+  );
+
+  // Respects a smaller (including fractional) per-request timeoutMs option via AbortSignal.timeout.
+  await assert.rejects(
+    registry(
+      VERSION,
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () =>
+            reject(init.signal.reason),
+          );
+        }),
+      { timeoutMs: 25.9 },
+    ),
+    (error) => error.name === "TimeoutError",
+  );
+});
+
+test("verification waits until the published version becomes visible and retries transient errors", async () => {
+  assert.equal(REQUEST_TIMEOUT_MS, 20_000);
+  assert.equal(WAIT_ATTEMPTS, 80);
+  assert.equal(WAIT_INTERVAL, 15_000);
+  assert.equal(WAIT_TIMEOUT_MS, 20 * 60_000);
+  assert.equal(FINISH_WAIT_ATTEMPTS, 20);
+  assert.equal(FINISH_WAIT_TIMEOUT_MS, 5 * 60_000);
+
   const metadata = { version: VERSION };
-  const answers = [null, null, metadata];
-  let delays = 0;
-  const found = await waitForPackage({
-    lookup: async () => answers.shift(),
-    version: VERSION,
-    delay: async (ms) => {
-      assert.equal(ms, 15_000);
-      delays++;
+  const steps = [
+    () => null,
+    () => {
+      throw new HttpError(503, "npm registry lookup failed: HTTP 503");
     },
+    () => {
+      throw new HttpError(429, "npm registry lookup failed: HTTP 429");
+    },
+    () => {
+      throw new TypeError("fetch failed");
+    },
+    () => null,
+    () => metadata,
+  ];
+  const delays = [];
+  const logs = [];
+  const found = await waitForPackage({
+    lookup: async () => steps.shift()(),
+    version: VERSION,
+    delay: async (ms) => delays.push(ms),
+    log: (line) => logs.push(line),
   });
   assert.equal(found, metadata);
-  assert.equal(delays, 2);
+  assert.deepEqual(delays, [15_000, 15_000, 15_000, 15_000, 15_000]);
+  // Logs on attempt 1 and attempt 4 (every ~1 minute), not every poll.
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /not visible on npm yet.*Attempt 1 of 80/);
+  assert.match(logs[1], /fetch failed.*Attempt 4 of 80/);
+});
+
+test("verification enforces the elapsed-time deadline across slow 404s and request timeouts", async () => {
+  // 8-second slow 404 responses: stays within the 20-minute deadline and caps
+  // the final fetch timeout to the 4 seconds remaining.
+  let clock = 0;
+  const seenTimeouts = [];
+  const delays = [];
+  await assert.rejects(
+    waitForPackage({
+      version: VERSION,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        seenTimeouts.push(timeoutMs);
+        assert.ok(timeoutMs >= 1 && timeoutMs <= REQUEST_TIMEOUT_MS);
+        assert.ok(timeoutMs <= WAIT_TIMEOUT_MS - clock);
+        if (timeoutMs < 8_000) {
+          clock += timeoutMs;
+          throw new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          );
+        }
+        clock += 8_000;
+        return null;
+      },
+      delay: async (ms) => {
+        assert.ok(ms <= WAIT_INTERVAL && ms < WAIT_TIMEOUT_MS - clock);
+        delays.push(ms);
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    new RegExp(
+      `${PACKAGE}@${VERSION} is not on npm after 53 attempts over 20 minutes`,
+    ),
+  );
+  assert.equal(clock, WAIT_TIMEOUT_MS);
+  assert.equal(seenTimeouts.at(-1), 4_000);
+  assert.equal(delays.length, 52);
+
+  // Full 20-second request timeouts: stays within 20 minutes (35 attempts, not 47 min)
+  // and caps the final fetch to the remaining 10 seconds.
+  clock = 0;
+  const timeoutCaps = [];
+  await assert.rejects(
+    waitForPackage({
+      version: VERSION,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        timeoutCaps.push(timeoutMs);
+        clock += timeoutMs;
+        throw new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        );
+      },
+      delay: async (ms) => {
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    new RegExp(
+      `${PACKAGE}@${VERSION} is not on npm after 35 attempts over 20 minutes`,
+    ),
+  );
+  assert.equal(clock, WAIT_TIMEOUT_MS);
+  assert.equal(timeoutCaps.at(-1), 10_000);
+
+  // Finish window (5 minutes) with 9-second slow 404s stops at 4m57s (13 attempts)
+  // rather than sleeping past the deadline with no time left for another lookup.
+  clock = 0;
+  const finishTimeouts = [];
+  await assert.rejects(
+    waitForPackage({
+      version: VERSION,
+      attempts: FINISH_WAIT_ATTEMPTS,
+      timeoutMs: FINISH_WAIT_TIMEOUT_MS,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        finishTimeouts.push(timeoutMs);
+        assert.ok(timeoutMs <= FINISH_WAIT_TIMEOUT_MS - clock);
+        clock += Math.min(9_000, timeoutMs);
+        return null;
+      },
+      delay: async (ms) => {
+        assert.ok(ms < FINISH_WAIT_TIMEOUT_MS - clock);
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    new RegExp(
+      `${PACKAGE}@${VERSION} is not on npm after 13 attempts over 5 minutes`,
+    ),
+  );
+  assert.equal(finishTimeouts.length, 13);
+  assert.equal(finishTimeouts.at(-1), 12_000);
+  assert.equal(clock, 297_000);
+
+  // Fractional monotonic timestamps floor request timeouts to whole milliseconds
+  // and stop when sleeping would leave less than 1 ms for another lookup.
+  clock = 100.25;
+  const fractionalTimeouts = [];
+  let fractionalDelays = 0;
+  await assert.rejects(
+    waitForPackage({
+      version: VERSION,
+      timeoutMs: 35_000,
+      now: () => clock,
+      lookup: async (_version, { timeoutMs }) => {
+        assert.ok(Number.isInteger(timeoutMs));
+        fractionalTimeouts.push(timeoutMs);
+        clock += fractionalTimeouts.length === 1 ? 15_999.25 : 4_000.1;
+        return null;
+      },
+      delay: async (ms) => {
+        fractionalDelays++;
+        clock += ms;
+      },
+      log: () => {},
+    }),
+    new RegExp(`${PACKAGE}@${VERSION} is not on npm after 2 attempts`),
+  );
+  // Attempt 1 leaves 19_000.75 ms (> 15_000 + 1), sleeps 15_000 ms -> 4_000.75 ms left -> floored to 4_000 ms.
+  // Attempt 2 leaves 0.65 ms (< 15_000 + 1), stops without another sleep.
+  assert.deepEqual(fractionalTimeouts, [20_000, 4_000]);
+  assert.equal(fractionalDelays, 1);
+
+  // When 15_000.4 ms remain after a lookup, sleeping 15_000 ms would leave < 1 ms, so stop immediately.
+  clock = 50.1;
+  let subMsLookups = 0;
+  await assert.rejects(
+    waitForPackage({
+      version: VERSION,
+      timeoutMs: 20_000,
+      now: () => clock,
+      lookup: async () => {
+        subMsLookups++;
+        clock += 4_999.6;
+        return null;
+      },
+      delay: async () => assert.fail("must not sleep for < 1 ms remaining"),
+      log: () => {},
+    }),
+    new RegExp(`${PACKAGE}@${VERSION} is not on npm after 1 attempts`),
+  );
+  assert.equal(subMsLookups, 1);
+
+  // Default clock is monotonic (performance.now) and ignores wall-clock Date.now() jumps.
+  const realDateNow = Date.now;
+  let jumps = 0;
+  Date.now = () => realDateNow() + ++jumps * 60 * 60_000;
+  try {
+    let calls = 0;
+    const found = await waitForPackage({
+      version: VERSION,
+      lookup: async (_version, { timeoutMs }) => {
+        assert.ok(Number.isInteger(timeoutMs));
+        return ++calls === 2 ? { version: VERSION } : null;
+      },
+      delay: async () => {},
+      log: () => {},
+    });
+    assert.deepEqual(found, { version: VERSION });
+    assert.equal(calls, 2);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("verification fails immediately on non-429 client errors", async () => {
+  for (const status of [401, 403]) {
+    await assert.rejects(
+      waitForPackage({
+        lookup: async () => {
+          throw new HttpError(
+            status,
+            `npm registry lookup failed: HTTP ${status}`,
+          );
+        },
+        version: VERSION,
+        delay: async () => assert.fail("client errors must not wait"),
+        log: () => {},
+      }),
+      (error) => error instanceof HttpError && error.status === status,
+    );
+  }
 });
 
 test("verification fails with the not on npm message once the attempts are exhausted", async () => {
@@ -910,8 +1208,9 @@ test("verification fails with the not on npm message once the attempts are exhau
       version: VERSION,
       delay: async () => {},
       attempts: 3,
+      log: () => {},
     }),
-    new RegExp(`${PACKAGE}@${VERSION} is not on npm`),
+    new RegExp(`${PACKAGE}@${VERSION} is not on npm after 3 attempts`),
   );
   assert.equal(lookups, 3);
 });
@@ -1013,12 +1312,17 @@ test("the verify install is retried while npm reports ETARGET", async () => {
     { status: 0, stderr: "" },
   ];
   const delays = [];
+  const seenAttempts = [];
   const attempts = await installPublished({
-    install: () => answers.shift(),
+    install: (attempt) => {
+      seenAttempts.push(attempt);
+      return answers.shift();
+    },
     version: VERSION,
     delay: async (ms) => delays.push(ms),
   });
   assert.equal(attempts, 3);
+  assert.deepEqual(seenAttempts, [1, 2, 3]);
   assert.deepEqual(delays, [INSTALL_INTERVAL, INSTALL_INTERVAL]);
 });
 

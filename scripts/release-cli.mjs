@@ -54,6 +54,18 @@ const RUN_BY_THE_BUILD_JOB = { prepack: "npm run build" };
 const BUNDLE_CHECK = fileURLToPath(
   new URL("./check-bundle.mjs", import.meta.url),
 );
+// npm processes a tarball publish asynchronously and can take over 8 minutes
+// before the version endpoint serves it, so verification polls up to an
+// elapsed 20-minute deadline (within Verify CLI's 30-minute timeout, leaving
+// room for install retries).
+export const REQUEST_TIMEOUT_MS = 20_000;
+export const WAIT_INTERVAL = 15_000;
+export const WAIT_TIMEOUT_MS = 20 * 60_000;
+export const WAIT_ATTEMPTS = 80;
+// The finish job runs after verify already confirmed visibility and has a
+// 15-minute job timeout, so it bounds registry polling to 5 minutes.
+export const FINISH_WAIT_TIMEOUT_MS = 5 * 60_000;
+export const FINISH_WAIT_ATTEMPTS = 20;
 // The verify job retries an install that finds no matching version for this
 // long: npm's package index can lag the version endpoint by minutes.
 export const INSTALL_ATTEMPTS = 20;
@@ -67,6 +79,7 @@ const run = (cmd, args, options = {}) =>
     ...options,
   })?.trim();
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const monotonicNow = () => performance.now();
 const fail = (message) => {
   console.error(message);
   process.exit(1);
@@ -365,13 +378,35 @@ function reportedIntegrity() {
   return integrity;
 }
 
-async function registry(version) {
-  const response = await fetch(
-    `https://registry.npmjs.org/${PACKAGE.replace("/", "%2f")}/${version}`,
-    { headers: { "cache-control": "no-cache" } },
+export class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function registry(version, fetcher = fetch, options = {}) {
+  const fetchImpl = typeof fetcher === "function" ? fetcher : fetch;
+  const { timeoutMs = REQUEST_TIMEOUT_MS } =
+    typeof fetcher === "function" ? options : (fetcher ?? {});
+  const requestTimeoutMs = Math.max(
+    1,
+    Math.min(REQUEST_TIMEOUT_MS, Math.floor(timeoutMs)),
+  );
+  const response = await fetchImpl(
+    `${REGISTRY}/${PACKAGE.replace("/", "%2f")}/${encodeURIComponent(version)}`,
+    {
+      headers: { accept: "application/json", "cache-control": "no-cache" },
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    },
   );
   if (response.status === 404) return null;
-  if (!response.ok) fail(`npm registry lookup failed: HTTP ${response.status}`);
+  if (!response.ok) {
+    throw new HttpError(
+      response.status,
+      `npm registry lookup failed: HTTP ${response.status}`,
+    );
+  }
   return response.json();
 }
 
@@ -481,7 +516,9 @@ async function checkedTarball(pkg, head) {
 async function publish() {
   const { pkg, head } = context();
   const { tarball, integrity } = await checkedTarball(pkg, head);
-  const existing = await registry(pkg.version);
+  const existing = await registry(pkg.version).catch((error) =>
+    fail(error.message),
+  );
   if (existing) {
     if (existing.gitHead !== head)
       fail(
@@ -503,28 +540,75 @@ async function publish() {
   });
 }
 
-// npm keeps processing a publish for some minutes before the version is
-// visible, so verification polls the registry before it judges.
+// npm processes a tarball publish asynchronously and can take over 8 minutes
+// before the version endpoint serves it, so verification polls within an
+// elapsed-time deadline before judging.
 export async function waitForPackage({
   lookup,
   version,
   delay = sleep,
-  attempts = 20,
+  now = monotonicNow,
+  attempts = WAIT_ATTEMPTS,
+  interval = WAIT_INTERVAL,
+  timeoutMs = WAIT_TIMEOUT_MS,
+  log = console.error,
 }) {
+  const start = now();
+  const deadline = start + timeoutMs;
+  let lastError;
+  let tried = 0;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const metadata = await lookup(version);
+    const remainingMs = Math.floor(deadline - now());
+    if (attempt > 1 && remainingMs <= 0) break;
+    const requestTimeoutMs = Math.max(
+      1,
+      Math.min(REQUEST_TIMEOUT_MS, remainingMs),
+    );
+    tried = attempt;
+    let metadata;
+    try {
+      metadata = await lookup(version, { timeoutMs: requestTimeoutMs });
+      lastError = undefined;
+    } catch (error) {
+      // Authentication and other client errors require intervention, not retries.
+      if (error?.status && error.status < 500 && error.status !== 429)
+        throw error;
+      lastError = error;
+    }
     if (metadata) return metadata;
-    if (attempt < attempts) await delay(15_000);
+    if (attempt >= attempts) break;
+    // Stop once sleeping the poll interval would leave less than 1 ms for another lookup.
+    if (Math.floor(deadline - now() - interval) <= 0) break;
+    if (attempt === 1 || attempt % 4 === 0) {
+      const reason = lastError
+        ? `last error: ${lastError.message}`
+        : "not visible on npm yet";
+      log(
+        `Waiting for ${PACKAGE}@${version} (${reason}). Attempt ${attempt} of ${attempts}, retrying in ${Math.round(interval / 1000)} seconds.`,
+      );
+    }
+    await delay(interval);
   }
-  throw new Error(`${PACKAGE}@${version} is not on npm`);
+  const elapsedMs = Math.max(now() - start, (tried - 1) * interval);
+  throw new Error(
+    `${PACKAGE}@${version} is not on npm after ${tried} attempts over ${Math.round(elapsedMs / 60_000)} minutes`,
+    { cause: lastError },
+  );
 }
 
 // The registry's record of this version, which must name this commit, carry
 // the tarball the build job packed, and hold a signature and provenance.
-async function published(pkg, head, integrity) {
+async function published(
+  pkg,
+  head,
+  integrity,
+  { attempts = WAIT_ATTEMPTS, timeoutMs = WAIT_TIMEOUT_MS } = {},
+) {
   const metadata = await waitForPackage({
     lookup: registry,
     version: pkg.version,
+    attempts,
+    timeoutMs,
   }).catch((error) => fail(error.message));
   if (
     metadata.gitHead !== head ||
@@ -547,7 +631,7 @@ export async function installPublished({
   interval = INSTALL_INTERVAL,
 }) {
   for (let attempt = 1; ; attempt++) {
-    const { status, stderr } = install();
+    const { status, stderr } = install(attempt);
     if (status === 0) return attempt;
     if (!/\bETARGET\b/.test(stderr ?? ""))
       throw new Error(
@@ -574,9 +658,13 @@ async function verify() {
     join(sandbox, "package.json"),
     JSON.stringify({ name: "verify", private: true }),
   );
+  let cache;
   await installPublished({
     version: pkg.version,
-    install: () => {
+    install: (attempt) => {
+      // Fresh cache per attempt prevents a stale packument from repeating
+      // ETARGET after the version endpoint lists the publish.
+      cache = join(sandbox, `cache-${attempt}`);
       const result = spawnSync(
         "npm",
         [
@@ -585,6 +673,8 @@ async function verify() {
           "--no-audit",
           "--no-fund",
           "--prefer-online",
+          `--registry=${REGISTRY}`,
+          `--cache=${cache}`,
           `${PACKAGE}@${pkg.version}`,
         ],
         {
@@ -602,7 +692,17 @@ async function verify() {
   );
   if (lock.packages?.[`node_modules/${PACKAGE}`]?.integrity !== integrity)
     fail("The installed tarball is not the one the build job packed");
-  run("npm", ["audit", "signatures"], { cwd: sandbox, stdio: "inherit" });
+  run(
+    "npm",
+    [
+      "audit",
+      "signatures",
+      "--prefer-online",
+      `--cache=${cache}`,
+      `--registry=${REGISTRY}`,
+    ],
+    { cwd: sandbox, stdio: "inherit" },
+  );
   const installed = run(
     "node",
     ["-e", `console.log(require('${PACKAGE}/package.json').version)`],
@@ -637,7 +737,10 @@ async function verify() {
 // The finish job. It checks the registry through fetch and runs no npm.
 async function finish() {
   const { pkg, marker, head, tag } = context();
-  await published(pkg, head, reportedIntegrity());
+  await published(pkg, head, reportedIntegrity(), {
+    attempts: FINISH_WAIT_ATTEMPTS,
+    timeoutMs: FINISH_WAIT_TIMEOUT_MS,
+  });
   const token = process.env.GITHUB_TOKEN;
   if (!token) fail("GITHUB_TOKEN is required to complete the GitHub Release");
   const repo = process.env.GITHUB_REPOSITORY;
