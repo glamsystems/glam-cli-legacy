@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "package": "@glamsystems/glam-cli",
+  "version": "1.4.2",
+  "source": {
+    "repository": "glamsystems/glam",
+    "commit": "26b6226d088d5a6f3f22d1b1407cedc5d623e4ea"
+  },
+  "notes": "### Bug Fixes\n\n* **cli:** pin the SDK to 1.4.2 ([#1834](https://github.com/glamsystems/glam/issues/1834)) ([6c40eda](https://github.com/glamsystems/glam/commit/6c40eda2f655229deef6339b2a6fe745e983fc3e))\n* **runtime:** require Node 26.15.1 for the JSON parser fix ([#1831](https://github.com/glamsystems/glam/issues/1831)) ([98bd96f](https://github.com/glamsystems/glam/commit/98bd96ffa30c98e7f0e21c934dccf07407482f45))"
+}
